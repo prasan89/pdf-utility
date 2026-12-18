@@ -1,0 +1,12 @@
+spring:
+  cloud:
+    gcp:
+      pubsub:
+        enabled: false
+      storage:
+        enabled: false
+
+app:
+  gcs:
+    use-local-storage: true
+    local-storage-path: /tmp/pdfutil-local

@@ -1,0 +1,172 @@
+name: Deploy to Staging and Production
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+env:
+  GCP_REGION: us-central1
+  JAVA_VERSION: '21'
+  NODE_VERSION: '20'
+
+jobs:
+  build:
+    name: Build Images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=$(echo $GITHUB_SHA | head -c7)" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Authenticate to GCP (Staging)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.GCP_SA_EMAIL_STAGING }}
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build and test backend
+        working-directory: backend
+        run: mvn verify -B
+
+      - name: Build and push images
+        env:
+          REGISTRY: us-central1-docker.pkg.dev/pdfutil-staging/pdf-utility
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          docker build -f backend/Dockerfile.api -t $REGISTRY/api:$TAG backend/
+          docker build -f backend/Dockerfile.worker -t $REGISTRY/worker:$TAG backend/
+          cd frontend && npm ci && npm run build
+          docker build -f frontend/Dockerfile -t $REGISTRY/frontend:$TAG frontend/
+          docker push $REGISTRY/api:$TAG
+          docker push $REGISTRY/worker:$TAG
+          docker push $REGISTRY/frontend:$TAG
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (Staging)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.GCP_SA_EMAIL_STAGING }}
+
+      - name: Deploy to Staging
+        env:
+          TAG: ${{ needs.build.outputs.image_tag }}
+          PROJECT: pdfutil-staging
+          REGISTRY: us-central1-docker.pkg.dev/pdfutil-staging/pdf-utility
+        run: |
+          gcloud run deploy api-service \
+            --image $REGISTRY/api:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT
+
+          gcloud run deploy worker-service \
+            --image $REGISTRY/worker:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT
+
+          gcloud run deploy frontend-service \
+            --image $REGISTRY/frontend:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT
+
+      - name: Run integration tests
+        run: |
+          API_URL=$(gcloud run services describe api-service --region ${{ env.GCP_REGION }} --project pdfutil-staging --format 'value(status.url)')
+          curl -f "$API_URL/actuator/health" || exit 1
+          echo "Staging smoke test passed"
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (Production)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.GCP_SA_EMAIL_PROD }}
+
+      - name: Push images to prod registry
+        env:
+          TAG: ${{ needs.build.outputs.image_tag }}
+          STAGING_REGISTRY: us-central1-docker.pkg.dev/pdfutil-staging/pdf-utility
+          PROD_REGISTRY: us-central1-docker.pkg.dev/pdfutil-prod/pdf-utility
+        run: |
+          for service in api worker frontend; do
+            docker pull $STAGING_REGISTRY/$service:$TAG
+            docker tag $STAGING_REGISTRY/$service:$TAG $PROD_REGISTRY/$service:$TAG
+            docker push $PROD_REGISTRY/$service:$TAG
+          done
+
+      - name: Deploy to Production
+        env:
+          TAG: ${{ needs.build.outputs.image_tag }}
+          PROJECT: pdfutil-prod
+          REGISTRY: us-central1-docker.pkg.dev/pdfutil-prod/pdf-utility
+        run: |
+          gcloud run deploy api-service \
+            --image $REGISTRY/api:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT \
+            --min-instances 1 \
+            --max-instances 50
+
+          gcloud run deploy worker-service \
+            --image $REGISTRY/worker:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT \
+            --min-instances 0 \
+            --max-instances 10
+
+          gcloud run deploy frontend-service \
+            --image $REGISTRY/frontend:$TAG \
+            --region ${{ env.GCP_REGION }} \
+            --project $PROJECT \
+            --min-instances 1 \
+            --max-instances 30
+
+      - name: Production smoke test
+        run: |
+          sleep 30
+          curl -f "https://api.pdfutil.app/actuator/health" || exit 1

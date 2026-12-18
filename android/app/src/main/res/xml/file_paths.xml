@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-cache-path name="my_images" path="." />
+    <cache-path name="cached_files" path="." />
+    <external-files-path name="my_documents" path="." />
+</paths>

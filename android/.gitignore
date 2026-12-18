@@ -1,0 +1,15 @@
+# Built files
+.gradle/
+build/
+*.apk
+*.aab
+local.properties
+.idea/
+*.iml
+*.keystore
+google-services.json
+release/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof

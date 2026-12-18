@@ -1,0 +1,129 @@
+name: Deploy to Development
+
+on:
+  push:
+    branches: [develop]
+
+env:
+  GCP_PROJECT_ID: pdfutil-dev
+  GCP_REGION: us-central1
+  ARTIFACT_REGISTRY: us-central1-docker.pkg.dev/pdfutil-dev/pdf-utility
+  JAVA_VERSION: '21'
+  NODE_VERSION: '20'
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (Workload Identity)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.GCP_SA_EMAIL_DEV }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build backend JAR
+        working-directory: backend
+        run: mvn package -DskipTests -B
+
+      - name: Set image tag
+        run: echo "IMAGE_TAG=$(echo $GITHUB_SHA | head -c7)" >> $GITHUB_ENV
+
+      - name: Build and push API image
+        run: |
+          docker build -f backend/Dockerfile.api -t ${{ env.ARTIFACT_REGISTRY }}/api:${{ env.IMAGE_TAG }} backend/
+          docker push ${{ env.ARTIFACT_REGISTRY }}/api:${{ env.IMAGE_TAG }}
+
+      - name: Build and push Worker image
+        run: |
+          docker build -f backend/Dockerfile.worker -t ${{ env.ARTIFACT_REGISTRY }}/worker:${{ env.IMAGE_TAG }} backend/
+          docker push ${{ env.ARTIFACT_REGISTRY }}/worker:${{ env.IMAGE_TAG }}
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+        env:
+          NEXT_PUBLIC_API_URL: https://api-dev.pdfutil.app
+
+      - name: Build and push Frontend image
+        run: |
+          docker build -f frontend/Dockerfile -t ${{ env.ARTIFACT_REGISTRY }}/frontend:${{ env.IMAGE_TAG }} frontend/
+          docker push ${{ env.ARTIFACT_REGISTRY }}/frontend:${{ env.IMAGE_TAG }}
+
+      - name: Deploy API to Cloud Run (dev)
+        run: |
+          gcloud run deploy api-service \
+            --image ${{ env.ARTIFACT_REGISTRY }}/api:${{ env.IMAGE_TAG }} \
+            --region ${{ env.GCP_REGION }} \
+            --project ${{ env.GCP_PROJECT_ID }} \
+            --platform managed \
+            --allow-unauthenticated \
+            --cpu 2 \
+            --memory 2Gi \
+            --concurrency 80 \
+            --max-instances 10 \
+            --min-instances 0 \
+            --timeout 60 \
+            --set-env-vars "SPRING_PROFILES_ACTIVE=gcp,GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }}" \
+            --set-secrets "DB_PASSWORD=db-password:latest,JWT_SECRET=jwt-secret:latest" \
+            --service-account sa-api@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Deploy Worker to Cloud Run (dev)
+        run: |
+          gcloud run deploy worker-service \
+            --image ${{ env.ARTIFACT_REGISTRY }}/worker:${{ env.IMAGE_TAG }} \
+            --region ${{ env.GCP_REGION }} \
+            --project ${{ env.GCP_PROJECT_ID }} \
+            --platform managed \
+            --no-allow-unauthenticated \
+            --cpu 4 \
+            --memory 8Gi \
+            --concurrency 1 \
+            --max-instances 5 \
+            --min-instances 0 \
+            --timeout 300 \
+            --set-env-vars "SPRING_PROFILES_ACTIVE=gcp,worker,GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},MAX_WORKERS=5" \
+            --set-secrets "DB_PASSWORD=db-password:latest,JWT_SECRET=jwt-secret:latest" \
+            --service-account sa-worker@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Deploy Frontend to Cloud Run (dev)
+        run: |
+          gcloud run deploy frontend-service \
+            --image ${{ env.ARTIFACT_REGISTRY }}/frontend:${{ env.IMAGE_TAG }} \
+            --region ${{ env.GCP_REGION }} \
+            --project ${{ env.GCP_PROJECT_ID }} \
+            --platform managed \
+            --allow-unauthenticated \
+            --cpu 1 \
+            --memory 512Mi \
+            --concurrency 1000 \
+            --max-instances 20 \
+            --min-instances 0 \
+            --timeout 30
+
+      - name: Run smoke tests
+        run: |
+          API_URL=$(gcloud run services describe api-service --region ${{ env.GCP_REGION }} --project ${{ env.GCP_PROJECT_ID }} --format 'value(status.url)')
+          curl -f "$API_URL/actuator/health" || exit 1
+          echo "Smoke test passed"

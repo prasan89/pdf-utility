@@ -1,0 +1,124 @@
+spring:
+  application:
+    name: pdf-utility-api
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:local}
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/pdfutil}
+    username: ${DB_USERNAME:pdfutil}
+    password: ${DB_PASSWORD:password}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: true
+    open-in-view: false
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 5000ms
+      lettuce:
+        pool:
+          max-active: 10
+          max-idle: 5
+
+  session:
+    store-type: redis
+    timeout: 30m
+
+  servlet:
+    multipart:
+      enabled: false
+
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: false
+    default-property-inclusion: non_null
+
+server:
+  port: 8080
+  compression:
+    enabled: true
+  error:
+    include-message: never
+    include-stacktrace: never
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: when-authorized
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:changeme-at-least-512-bits-long-secret-key-for-development-only-please}
+    access-token-expiry: 900
+    refresh-token-expiry: 2592000
+
+  gcs:
+    project-id: ${GCP_PROJECT_ID:pdfutil-dev}
+    buckets:
+      uploads: ${GCS_BUCKET_UPLOADS:pdfutil-dev-uploads}
+      processing-temp: ${GCS_BUCKET_TEMP:pdfutil-dev-processing-temp}
+      results: ${GCS_BUCKET_RESULTS:pdfutil-dev-results}
+      user-assets: ${GCS_BUCKET_ASSETS:pdfutil-dev-user-assets}
+    signed-url-expiry-upload: 900
+    signed-url-expiry-download: 3600
+
+  pubsub:
+    pdf-jobs-topic: pdf-jobs
+    pdf-jobs-subscription: pdf-jobs-worker-sub
+    job-events-topic: job-events
+    job-events-subscription: job-events-api-sub
+
+  workers:
+    max-instances: ${MAX_WORKERS:5}
+    max-file-size: ${MAX_FILE_SIZE:524288000}
+    max-processing-time: ${MAX_PROCESSING_TIME:300}
+    max-concurrent-jobs: ${MAX_CONCURRENT_JOBS:5}
+
+  cors:
+    allowed-origins: ${CORS_ORIGINS:http://localhost:3000}
+
+  security:
+    rate-limit:
+      enabled: true
+      requests-per-minute: 60
+      requests-per-minute-auth: 200
+
+  storage:
+    results-ttl-days:
+      free: 7
+      pro: 30
+      business: 90
+
+  frontend:
+    url: ${FRONTEND_URL:http://localhost:3000}
+
+logging:
+  level:
+    com.pdfutil: DEBUG
+    org.springframework.security: INFO
